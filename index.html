@@ -4771,6 +4771,7 @@ function parseCsvText(text){
 }
 function buildSalesIdx(){
   SALES_IDX=new Map(); SALES_INFO=null;
+  try{ _invalidatePoItemIdx(); }catch(e){}
   const add=(k,item,r)=>{
     let m=SALES_IDX.get(k); if(!m){ m=new Map(); SALES_IDX.set(k,m); }
     let a=m.get(item); if(!a){ a={dus:0,val:0,ts:0}; m.set(item,a); }
@@ -4779,9 +4780,23 @@ function buildSalesIdx(){
   for(const r of SALES_ROWS){
     const item=normItemKey(r.item);
     add(normPoKey(r.po),item,r);
-    const d=String(r.po).replace(/\D/g,'');
-    if(d.length>=6) add('D:'+d,item,r);
+    for(const k of new Set(_poTokens(r.po))) add(k,item,r);
   }
+}
+/* Kunci pencocokan nomor PO yang toleran: (1) hanya angka, (2) angka tanpa nol di depan (Excel sering membuang nol di depan),
+   (3) tiap deretan angka >=7 digit di dalam teks PO (mis. "PO 2611060334644/1"). Dicoba berurutan; yang pertama cocok dipakai. */
+function _poTokens(s){
+  const str=String(s==null?'':s), out=[];
+  const d=str.replace(/\D/g,'');
+  if(d.length>=6){ out.push('D:'+d); const z=d.replace(/^0+/,''); if(z.length>=6) out.push('Z:'+z); }
+  const runs=str.match(/\d{7,}/g)||[];
+  for(const x of runs){ const z=x.replace(/^0+/,''); if(z.length>=7) out.push('T:'+z); }
+  return out;
+}
+function _salesPoMap(fpp){
+  let m=SALES_IDX.get(normPoKey(fpp)); if(m) return m;
+  for(const k of _poTokens(fpp)){ m=SALES_IDX.get(k); if(m) return m; }
+  return null;
 }
 /* Info tambahan dari CSV penjualan per PO (Entity, Branch, Salesperson, Kode Outlet) & Brand per item */
 let SALES_INFO=null;
@@ -4803,8 +4818,7 @@ function salesInfoFor(fpp,itemNo){
 }
 function salesDiagFor(fpp,itemNo){
   if(!SALES_IDX.size) return 'Data penjualan kosong / belum terbaca. Upload ulang CSV.';
-  let m=SALES_IDX.get(normPoKey(fpp));
-  if(!m){ const d=String(fpp||'').replace(/\D/g,''); if(d.length>=6) m=SALES_IDX.get('D:'+d); }
+  let m=_salesPoMap(fpp);
   if(!m) return 'No PO "'+fpp+'" tidak ada di kolom Po Customer penjualan.';
   const list=[...m.keys()].join(', ');
   if(!normItemKey(itemNo)) return 'PO ada di penjualan, tapi No Item sistem kosong (item belum termapping di Master Barang Sistem). Item di penjualan: '+list;
@@ -4812,14 +4826,12 @@ function salesDiagFor(fpp,itemNo){
 }
 function salesOnlyItem(fpp){
   if(!SALES_IDX.size) return null;
-  let m=SALES_IDX.get(normPoKey(fpp));
-  if(!m){ const d=String(fpp||'').replace(/\D/g,''); if(d.length>=6) m=SALES_IDX.get('D:'+d); }
+  let m=_salesPoMap(fpp);
   return (m&&m.size===1)?[...m.values()][0]:null;
 }
 function salesFor(fpp,itemNo){
   if(!SALES_IDX.size) return null;
-  let m=SALES_IDX.get(normPoKey(fpp));
-  if(!m){ const d=String(fpp||'').replace(/\D/g,''); if(d.length>=6) m=SALES_IDX.get('D:'+d); }
+  let m=_salesPoMap(fpp);
   if(!m) return null;
   return m.get(normItemKey(itemNo))||null;
 }
@@ -4848,6 +4860,51 @@ function statusFrom(ord,real,hasReal,po){
   if(dd) return dd>=today?{aksi:'Belum Terkirim',cls:'wait'}:{aksi:'Tidak Terkirim',cls:'no'};
   return {aksi:'',cls:''};
 }
+/* ---- Pembagian penjualan untuk baris item ganda dalam 1 PO (anti realisasi dobel) ---- */
+let _POITEM_IDX=null;
+function _invalidatePoItemIdx(){ _POITEM_IDX=null; }
+function _poItemIdx(){
+  if(_POITEM_IDX && _POITEM_IDX.n===POS.length) return _POITEM_IDX.m;
+  const m=new Map();
+  POS.forEach(po=>{ (po.items||[]).forEach((it,idx)=>{
+    const k=(po.account||'')+'##'+(po.fpp||''); let a=m.get(k); if(!a){a=[];m.set(k,a);} a.push({po,it,idx});
+  }); });
+  _POITEM_IDX={n:POS.length,m}; return m;
+}
+function _resolveSales(account,fpp,fx,sNo){
+  let sl=salesFor(fx,sNo);
+  if(!sl && hasPoFix(account,fpp)) sl=salesOnlyItem(fx);   // PO sudah dikoreksi: jika PO penjualan hanya 1 item, pakai itu
+  return sl;
+}
+function _salesShare(r,sl,fx){
+  const full={dus:sl.dus,val:sl.val};
+  if(!r._po || r._itemIdx==null) return full;                    // baris manual / tanpa konteks PO: tidak dibagi
+  const list=_poItemIdx().get((r.account||'')+'##'+(r.fpp||''));
+  if(!list || list.length<2) return full;
+  const grp=[];
+  for(const e of list){
+    const it=e.it;
+    const mk=RL_MANUAL[rlKey({account:r.account,fpp:r.fpp,plu:it.plu,name:it.name})];
+    if(mk && mk.upd && (mk.dus!=null||mk.pcs!=null||mk.val!=null)) continue;   // item dengan realisasi manual tidak ikut mengambil penjualan
+    const sn=(typeof window.getSysItemNo==='function'?window.getSysItemNo(it.plu,it.name):'')||'';
+    if(_resolveSales(r.account,r.fpp,fx,sn)===sl) grp.push(e);
+  }
+  if(grp.length<2) return full;
+  const pos=grp.findIndex(e=>e.po===r._po && e.idx===r._itemIdx);
+  if(pos<0) return full;
+  // bobot: Qty PCS PO -> Qty Dus PO -> Total Value PO -> sama rata
+  let w=null;
+  for(const f of [e=>e.it.qty||0, e=>e.it.qtyDus||0, e=>e.it.total||0]){
+    const ws=grp.map(f); if(ws.reduce((a,b)=>a+b,0)>0){ w=ws; break; }
+  }
+  if(!w) w=grp.map(()=>1);
+  const tw=w.reduce((a,b)=>a+b,0);
+  if(pos===grp.length-1){          // baris terakhir menerima sisa agar total persis sama dengan penjualan
+    let ud=0,uv=0; for(let i=0;i<pos;i++){ ud+=sl.dus*w[i]/tw; uv+=sl.val*w[i]/tw; }
+    return {dus:sl.dus-ud,val:sl.val-uv};
+  }
+  return {dus:sl.dus*w[pos]/tw,val:sl.val*w[pos]/tw};
+}
 /* Hitung kolom realisasi satu baris Detail PO List (data penjualan, ditimpa update manual) */
 function realisasiInfo(r,po){
   const out={tgl:'',dus:null,pcs:null,val:null,pct:null,aksi:'',cls:'',manual:false,ket:'',diag:''};
@@ -4863,12 +4920,15 @@ function realisasiInfo(r,po){
   }else if(SALES_ROWS.length){
     const sNo=(typeof window.getSysItemNo==='function'?window.getSysItemNo(r.plu,r.name):'')||'';
     const _fx=poSalesNo(r.account,r.fpp);
-    let sl=salesFor(_fx,sNo);
-    if(!sl && hasPoFix(r.account,r.fpp)) sl=salesOnlyItem(_fx);   // PO sudah dikoreksi: jika PO penjualan hanya 1 item, pakai itu
+    let sl=_resolveSales(r.account,r.fpp,_fx,sNo);
     if(sl){
+      /* FIX realisasi dobel: kalau satu PO punya >1 baris item yang menunjuk ke item penjualan yang sama
+         (item ganda / 2 PLU termapping ke No Item sistem yang sama), jumlah penjualan DIBAGI ke baris-baris
+         itu, bukan dipakai penuh oleh tiap baris. */
+      const sh=_salesShare(r,sl,_fx);
       out.tgl=sl.ts?fmtDateOut(new Date(sl.ts)):'';
-      out.dus=sl.dus; out.val=sl.val;
-      if(qpd>0) out.pcs=Math.round(sl.dus*qpd);
+      out.dus=sh.dus; out.val=sh.val;
+      if(qpd>0) out.pcs=Math.round(sh.dus*qpd);
     }else{
       out.diag=salesDiagFor(poSalesNo(r.account,r.fpp),sNo);
     }
@@ -4902,7 +4962,7 @@ function makePosIdx(){
   for(const p of POS){ const k=p.fpp+'\u0001'+p.account; if(!a.has(k)) a.set(k,p); if(!f.has(p.fpp)) f.set(p.fpp,p); }
   return r=>a.get(r.fpp+'\u0001'+r.account)||f.get(r.fpp)||null;
 }
-function buildPoStat(){ const _pv=_noStatF; _noStatF=true; try{ _buildPoStatImpl(); } finally{ _noStatF=_pv; } }
+function buildPoStat(){ _invalidatePoItemIdx(); const _pv=_noStatF; _noStatF=true; try{ _buildPoStatImpl(); } finally{ _noStatF=_pv; } }
 function _buildPoStatImpl(){
   POSTAT=new Map(); const _pf=makePosIdx();
   const man=MANUAL_ITEMS.map((r,idx)=>({...r,_manual:true,_manualIdx:idx})).filter(r=>!accountFilter.length||accountFilter.includes(r.account));
@@ -4910,7 +4970,8 @@ function _buildPoStatImpl(){
     const po=r._po||_pf(r)||{};
     const x=realisasiInfo(r,po);
     const k=(r.account||'')+'##'+(r.fpp||'');
-    let a=POSTAT.get(k); if(!a){a={ord:0,real:0,ordP:0,realP:0,pcsOk:true,has:false,po};POSTAT.set(k,a);}
+    let a=POSTAT.get(k); if(!a){a={ord:0,real:0,ordP:0,realP:0,ordV:0,pcsOk:true,has:false,po,acc:r.account||'',fpp:r.fpp||''};POSTAT.set(k,a);}
+    a.ordV+=r.total||0;
     a.ord+=r.qtyDus||0; a.real+=x.dus||0;
     const _oP=Math.round(r.qty||0);
     a.ordP+=_oP; a.realP+=x.pcs||0;
@@ -4918,6 +4979,19 @@ function _buildPoStatImpl(){
     if(x.dus!=null||x.pcs!=null||x.val!=null) a.has=true;
   }
   POSTAT.forEach(a=>{
+    /* FIX: PO yang nomornya ADA di data penjualan tapi tidak satu pun item cocok (No Item beda/belum termapping)
+       dulu dianggap "Tidak Terkirim". Sekarang dinilai di level PO memakai nilai penjualan vs nilai PO. */
+    if(!a.has){
+      const sm=_salesPoMap(poSalesNo(a.acc,a.fpp));
+      if(sm){
+        let sv=0; sm.forEach(v=>{ sv+=v.val||0; });
+        if(sv>0){
+          a.poOnly=true;
+          Object.assign(a,(a.ordV>0&&sv<a.ordV*0.98)?{aksi:'Terkirim Sebagian',cls:'part'}:{aksi:'Terkirim',cls:'ok'});
+          a.pct=a.ordV>0?Math.min(sv/a.ordV*100,999):null; return;
+        }
+      }
+    }
     const useP=a.pcsOk && a.ordP>0, o=useP?a.ordP:a.ord, rl=useP?a.realP:a.real;
     Object.assign(a,statusFrom(o,rl,a.has,a.po)); a.pct=o>0?rl/o*100:null;
   });
@@ -4933,8 +5007,7 @@ function poStatusOf(r){
    otomatis terbaca ulang dari data penjualan. */
 function salesPoHit(fpp){
   if(!SALES_IDX.size) return null;                       // belum ada data penjualan
-  let m=SALES_IDX.get(normPoKey(fpp));
-  if(!m){ const d=String(fpp||'').replace(/\D/g,''); if(d.length>=6) m=SALES_IDX.get('D:'+d); }
+  let m=_salesPoMap(fpp);
   return m?m.size:0;                                     // jumlah item PO tsb di data penjualan
 }
 /* Nomor PO koreksi: HANYA dipakai untuk mencocokkan data penjualan. Nomor PO di list tetap apa adanya. */
@@ -4954,7 +5027,7 @@ function openRlModal(r){
   const ov=document.createElement('div');
   ov.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:99999;display:flex;align-items:center;justify-content:center';
   const inS='width:100%;box-sizing:border-box;background:var(--surface2);border:1px solid var(--border);color:var(--text);padding:8px 10px;border-radius:6px;font-size:13px;margin-top:4px';
-  ov.innerHTML=`<div style="background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:20px;width:420px;max-width:92vw">
+  ov.innerHTML=`<div style="background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:20px;width:620px;max-width:94vw;max-height:92vh;overflow:auto">
     <div style="font-weight:700;margin-bottom:4px">Update Nomor PO</div>
     <div style="font-size:11.5px;color:var(--muted);margin-bottom:12px">Salah ketik nomor PO? Masukkan nomor PO yang benar untuk dicocokkan ke data penjualan. Nomor PO di list tidak berubah.</div>
     <label style="font-size:12px;display:block">Nomor PO terbaca dashboard
@@ -4963,6 +5036,7 @@ function openRlModal(r){
       <input id="poNew" type="text" autocomplete="off" spellcheck="false" style="${inS}" placeholder="ketik nomor PO yang benar" value="${escHtmlSimple(poSalesNo(account,oldFpp))}"></label>
     <div id="poHint" style="font-size:11.5px;margin-top:8px;min-height:16px"></div>
     <div style="font-size:11px;color:var(--muted);margin-top:8px">Dipakai untuk semua item pada PO ini (${nItems} item) saat membaca realisasi. Tulis sama persis seperti kolom <b>Po Customer</b> di CSV penjualan.</div>
+    <div id="rlDelBox" style="margin-top:14px;border-top:1px solid var(--border);padding-top:12px"></div>
     <div style="display:flex;gap:8px;margin-top:16px;justify-content:flex-end;align-items:center">
       ${mk.upd?'<button type="button" id="rlReset" class="sbtn" style="margin-right:auto" title="Hapus realisasi manual lama pada item ini">Hapus realisasi manual</button>':''}
       <button type="button" id="rlCancel" class="sbtn">Batal</button>
@@ -4970,6 +5044,75 @@ function openRlModal(r){
     </div></div>`;
   document.body.appendChild(ov);
   const close=()=>ov.remove();
+  /* ---- Hapus item ganda / hapus seluruh PO (manual) ---- */
+  const delBox=ov.querySelector('#rlDelBox');
+  const delEntries=()=>{
+    const a=[];
+    POS.forEach(po=>{ if(po.account===account&&po.fpp===oldFpp) (po.items||[]).forEach(it=>a.push({src:'po',po,it})); });
+    MANUAL_ITEMS.forEach(m=>{ if(m.account===account&&m.fpp===oldFpp) a.push({src:'man',m}); });
+    return a;
+  };
+  const delVal=e=>e.src==='po'?e.it:e.m;
+  const delClean=()=>{            // buang realisasi/keterangan manual milik item yang sudah tidak ada
+    const alive=new Set(delEntries().map(e=>rlKey({account,fpp:oldFpp,plu:delVal(e).plu,name:delVal(e).name})));
+    const pre=account+'##'+oldFpp+'##';
+    for(const k of Object.keys(RL_MANUAL)) if(k.indexOf(pre)===0 && !alive.has(k)) delete RL_MANUAL[k];
+  };
+  const delAfter=()=>{ POSTAT=null; render(); drawDel(); };
+  const delSaveDb=(removedPo)=>{
+    if(removedPo){ try{ Promise.resolve(idbDeletePOS([(oldFpp||'')+'||'+(account||'')])).catch(e=>idbFail('menghapus data PO',e)); }catch(e){} }
+    idbSavePOS(POS).catch(e=>idbFail('menyimpan data PO',e));
+  };
+  const delOne=en=>{
+    const v=delVal(en);
+    if(!confirm('Hapus item ini dari PO '+oldFpp+'?\n\n'+(v.name||'(tanpa nama)')+(v.plu?' ['+v.plu+']':'')+'\nTotal Value: '+rp2(v.total||0)+'\n\nHanya item ini yang dihapus; item lain pada PO tetap ada.')) return;
+    let removedPo=false;
+    if(en.src==='po'){
+      const ix=en.po.items.indexOf(en.it); if(ix>=0) en.po.items.splice(ix,1);
+      if(!en.po.items.length){ const pi=POS.indexOf(en.po); if(pi>=0) POS.splice(pi,1); removedPo=true; }
+      delSaveDb(removedPo);
+    }else{
+      const ix=MANUAL_ITEMS.indexOf(en.m); if(ix>=0) MANUAL_ITEMS.splice(ix,1); saveManualItems();
+    }
+    delClean(); saveRlManual();
+    if(!delEntries().length){ close(); POSTAT=null; render(); return; }
+    delAfter();
+  };
+  const delAll=()=>{
+    const n=delEntries().length;
+    if(!confirm('Hapus SELURUH PO '+oldFpp+' ('+account+') beserta '+n+' item-nya?\n\nTindakan ini tidak bisa dibatalkan.')) return;
+    for(let i=POS.length-1;i>=0;i--) if(POS[i].account===account&&POS[i].fpp===oldFpp) POS.splice(i,1);
+    for(let i=MANUAL_ITEMS.length-1;i>=0;i--) if(MANUAL_ITEMS[i].account===account&&MANUAL_ITEMS[i].fpp===oldFpp) MANUAL_ITEMS.splice(i,1);
+    saveManualItems(); delSaveDb(true);
+    delete RL_MANUAL[poFixKey(account,oldFpp)]; delClean(); saveRlManual();
+    close(); POSTAT=null; render();
+  };
+  function drawDel(){
+    const list=delEntries();
+    const cnt=new Map();
+    list.forEach(e=>{ const v=delVal(e); const k=(v.plu||'')+'||'+(v.name||''); cnt.set(k,(cnt.get(k)||0)+1); });
+    let h='<div style="display:flex;align-items:center;gap:8px;margin-bottom:6px"><div style="font-weight:700;font-size:13px;flex:1">Hapus item / PO <span style="font-weight:400;color:var(--muted)">('+list.length+' item)</span></div>'
+      +'<button type="button" id="rlDelAll" class="sbtn" style="background:#b91c1c;color:#fff" title="Hapus PO ini beserta semua itemnya">🗑 Hapus seluruh PO</button></div>'
+      +'<div style="font-size:11px;color:var(--muted);margin-bottom:8px">Kalau ada item yang tersimpan ganda (menyebabkan realisasi tidak sesuai), hapus salah satunya di sini. Item bertanda <b style="color:#b45309">DOUBLE</b> memiliki PLU & nama yang sama dengan item lain di PO ini.</div>'
+      +'<div style="overflow:auto;max-height:240px;border:1px solid var(--border);border-radius:6px"><table style="width:100%;border-collapse:collapse;font-size:12px"><thead><tr style="background:var(--surface2)"><th style="text-align:left;padding:5px 8px">Item</th><th style="text-align:right;padding:5px 8px">Qty Dus</th><th style="text-align:right;padding:5px 8px">Qty PCS</th><th style="text-align:right;padding:5px 8px">Total Value</th><th style="padding:5px 8px"></th></tr></thead><tbody>';
+    list.forEach((e,i)=>{
+      const v=delVal(e), k=(v.plu||'')+'||'+(v.name||''), dbl=cnt.get(k)>1;
+      const no=(typeof window.getSysItemNo==='function'?window.getSysItemNo(v.plu,v.name):'')||'';
+      h+='<tr style="border-top:1px solid var(--border)"><td style="padding:5px 8px">'+escHtmlSimple(v.name||'(tanpa nama)')
+        +(no?' <span style="color:var(--muted)">· '+escHtmlSimple(no)+'</span>':'')
+        +(dbl?' <span style="color:#b45309;font-weight:700;font-size:10.5px">DOUBLE</span>':'')
+        +(e.src==='man'?' <span style="color:var(--muted);font-size:10.5px">(manual)</span>':'')+'</td>'
+        +'<td style="text-align:right;padding:5px 8px">'+(v.qtyDus?(+v.qtyDus).toLocaleString('id-ID',{maximumFractionDigits:2}):'—')+'</td>'
+        +'<td style="text-align:right;padding:5px 8px">'+(v.qty?(+v.qty).toLocaleString('id-ID'):'—')+'</td>'
+        +'<td style="text-align:right;padding:5px 8px">'+rp2(v.total||0)+'</td>'
+        +'<td style="padding:5px 8px;text-align:right"><button type="button" class="sbtn" data-del-i="'+i+'" style="color:#b91c1c" title="Hapus item ini">Hapus</button></td></tr>';
+    });
+    h+='</tbody></table></div>';
+    delBox.innerHTML=h;
+    delBox.querySelectorAll('[data-del-i]').forEach(b=>b.onclick=()=>delOne(list[+b.dataset.delI]));
+    delBox.querySelector('#rlDelAll').onclick=delAll;
+  }
+  drawDel();
   const inp=ov.querySelector('#poNew'), hint=ov.querySelector('#poHint');
   const showHint=()=>{
     const v=inp.value.trim();
@@ -5005,10 +5148,10 @@ function refreshSalesInfo(){
     const fd=t=>t?new Date(t).toLocaleDateString('id-ID'):'';
     const rng=(SALES_META.from&&SALES_META.to)?' &middot; mencakup <b>'+fd(SALES_META.from)+' &ndash; '+fd(SALES_META.to)+'</b>':'';
     const last=(SALES_META.newFrom&&SALES_META.newTo)?' ('+fd(SALES_META.newFrom)+' &ndash; '+fd(SALES_META.newTo)+')':'';
-    info.innerHTML='<span style="color:#15803d;font-weight:600">[v3: kunci = Item No Breakdown, Reset manual diperbaiki]</span> Penjualan: <b>'+SALES_ROWS.length.toLocaleString('id-ID')+'</b> baris tersimpan'+rng+' &middot; upload terakhir <b>'+escHtmlSimple(SALES_META.name)+'</b>'+last+' &middot; '+escHtmlSimple(SALES_META.at);
+    info.innerHTML='<span style="color:#15803d;font-weight:600">[v6: pencocokan PO toleran + status level PO + Diagnosa]</span> Penjualan: <b>'+SALES_ROWS.length.toLocaleString('id-ID')+'</b> baris tersimpan'+rng+' &middot; upload terakhir <b>'+escHtmlSimple(SALES_META.name)+'</b>'+last+' &middot; '+escHtmlSimple(SALES_META.at);
     if(clr) clr.style.display='';
   }else{
-    info.textContent='[v3: kunci = Item No Breakdown, Reset manual diperbaiki] Belum ada data penjualan. Upload CSV penjualan untuk mengisi kolom Realisasi & Status.';
+    info.textContent='[v6: pencocokan PO toleran + status level PO + Diagnosa] Belum ada data penjualan. Upload CSV penjualan untuk mengisi kolom Realisasi & Status.';
     if(clr) clr.style.display='none';
   }
 }
@@ -5066,6 +5209,51 @@ async function salesHandleFile(file){
     refreshSalesInfo(); render();
   }catch(e){ console.error(e); alert('Gagal membaca CSV penjualan: '+e.message); }
 }
+(function(){
+  const anchor=document.getElementById('salesUploadBtn'); if(!anchor||document.getElementById('salesDiagBtn')) return;
+  const b=document.createElement('button'); b.type='button'; b.className='sbtn'; b.id='salesDiagBtn';
+  b.textContent='\u{1F50D} Diagnosa Tidak Terkirim'; b.title='Daftar PO berstatus Tidak Terkirim beserta alasannya';
+  anchor.insertAdjacentElement('afterend',b);
+  b.onclick=()=>{
+    POSTAT=null; buildPoStat();
+    const idxs=new Map();   // indeks awalan/akhiran 7 digit untuk mencari kandidat nomor PO yang salah ketik
+    SALES_IDX.forEach((m,k)=>{ if(k.slice(0,2)!=='D:') return; const d=k.slice(2); if(d.length<8) return;
+      for(const t of ['S'+d.slice(-7),'P'+d.slice(0,7)]){ let a=idxs.get(t); if(!a){a=[];idxs.set(t,a);} if(a.length<3) a.push(d); } });
+    const rows=[];
+    POSTAT.forEach(a=>{
+      if(a.aksi!=='Tidak Terkirim') return;
+      const no=poSalesNo(a.acc,a.fpp), d=String(no||'').replace(/\D/g,'');
+      let why='', cand=[];
+      if(!SALES_IDX.size) why='Data penjualan belum diupload';
+      else if(!_salesPoMap(no)){
+        why='No PO tidak ada di kolom Po Customer penjualan';
+        if(d.length>=8){ for(const t of ['S'+d.slice(-7),'P'+d.slice(0,7)]) for(const c of (idxs.get(t)||[])) if(c!==d&&!cand.includes(c)) cand.push(c); }
+      }else why='PO ada di penjualan tetapi nilai bersihnya 0/negatif (retur)';
+      rows.push({acc:a.acc,fpp:a.fpp,tgl:(a.po&&a.po.tglKirim)||'',val:a.ordV||0,why,cand:cand.slice(0,3).join(', ')});
+    });
+    rows.sort((x,y)=>y.val-x.val);
+    const ov=document.createElement('div');
+    ov.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:99999;display:flex;align-items:center;justify-content:center';
+    const tot=rows.reduce((t,r)=>t+r.val,0);
+    let h='<div style="background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:18px;width:980px;max-width:96vw;max-height:92vh;display:flex;flex-direction:column">'
+      +'<div style="display:flex;align-items:center;gap:8px;margin-bottom:6px"><div style="font-weight:700;flex:1">Diagnosa PO Tidak Terkirim <span style="font-weight:400;color:var(--muted)">('+rows.length.toLocaleString("id-ID")+' PO &middot; '+rp2(tot)+')</span></div>'
+      +'<button type="button" class="sbtn" id="dgCsv">Unduh CSV</button><button type="button" class="sbtn" id="dgClose">Tutup</button></div>'
+      +'<div style="font-size:11.5px;color:var(--muted);margin-bottom:8px">Hanya PO yang nomornya benar-benar tidak ditemukan di data penjualan yang masih berstatus Tidak Terkirim. Kolom <b>Kandidat</b> = nomor PO di penjualan yang mirip (awalan/akhiran 7 digit sama); kalau cocok, kemungkinan salah ketik &rarr; perbaiki lewat tombol Update.</div>'
+      +'<div style="overflow:auto"><table style="width:100%;border-collapse:collapse;font-size:12px"><thead><tr style="background:var(--surface2);position:sticky;top:0"><th style="text-align:left;padding:5px 8px">Account</th><th style="text-align:left;padding:5px 8px">PO No.</th><th style="text-align:left;padding:5px 8px">Tgl Kirim</th><th style="text-align:right;padding:5px 8px">Total Value</th><th style="text-align:left;padding:5px 8px">Alasan</th><th style="text-align:left;padding:5px 8px">Kandidat</th></tr></thead><tbody>';
+    rows.slice(0,500).forEach(r=>{ h+='<tr style="border-top:1px solid var(--border)"><td style="padding:5px 8px">'+escHtmlSimple(r.acc)+'</td><td style="padding:5px 8px">'+escHtmlSimple(r.fpp)+'</td><td style="padding:5px 8px">'+escHtmlSimple(r.tgl)+'</td><td style="text-align:right;padding:5px 8px">'+rp2(r.val)+'</td><td style="padding:5px 8px">'+escHtmlSimple(r.why)+'</td><td style="padding:5px 8px">'+escHtmlSimple(r.cand)+'</td></tr>'; });
+    if(rows.length>500) h+='<tr><td colspan="6" style="padding:6px 8px;color:var(--muted)">... dan '+(rows.length-500).toLocaleString("id-ID")+' PO lainnya (lengkapnya ada di CSV)</td></tr>';
+    if(!rows.length) h+='<tr><td colspan="6" style="padding:10px 8px;color:var(--muted)">Tidak ada PO Tidak Terkirim.</td></tr>';
+    h+='</tbody></table></div></div>';
+    ov.innerHTML=h; document.body.appendChild(ov);
+    ov.querySelector('#dgClose').onclick=()=>ov.remove();
+    ov.addEventListener('mousedown',e=>{ if(e.target===ov) ov.remove(); });
+    ov.querySelector('#dgCsv').onclick=()=>{
+      const q=v=>'"'+String(v==null?'':v).replace(/"/g,'""')+'"';
+      const csv='\ufeff'+['Account,PO No,Tgl Kirim,Total Value,Alasan,Kandidat'].concat(rows.map(r=>[r.acc,r.fpp,r.tgl,r.val,r.why,r.cand].map(q).join(','))).join('\r\n');
+      const a=document.createElement('a'); a.href=URL.createObjectURL(new Blob([csv],{type:'text/csv;charset=utf-8'})); a.download='diagnosa_po_tidak_terkirim.csv'; document.body.appendChild(a); a.click(); a.remove();
+    };
+  };
+})();
 (function(){
   const btn=document.getElementById('salesUploadBtn'), inp=document.getElementById('salesFile'), clr=document.getElementById('salesClearBtn');
   if(btn&&inp){
@@ -5250,7 +5438,7 @@ function renderDetail(){
       <td class="l">${_rl.aksi?`<span class="aksi-badge ${_rl.cls}">${_rl.aksi}</span>`:'—'}</td>
       <td class="l">${_ps.aksi?`<span class="aksi-badge ${_ps.cls}" title="${_ps.pct!=null?_ps.pct.toFixed(1)+'% (total PO)':''}">${_ps.aksi}</span>`:'—'}</td>
       <td class="l"><input class="ket-in" data-ket="${escHtmlSimple(rlKey(r))}" placeholder="isi keterangan" value="${escHtmlSimple(_rl.ket)}"></td>
-      <td><button type="button" class="sbtn" data-rl-upd="${i}" title="Update nomor PO (ketik ulang)">✎ Update</button></td>
+      <td><button type="button" class="sbtn" data-rl-upd="${i}" title="Update nomor PO / hapus item ganda / hapus PO">✎ Update</button></td>
     </tr>`;
   });
   h+='</tbody>';
