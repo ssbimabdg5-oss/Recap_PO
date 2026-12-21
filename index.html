@@ -4770,7 +4770,7 @@ function parseCsvText(text){
   return rows;
 }
 function buildSalesIdx(){
-  SALES_IDX=new Map(); SALES_INFO=null;
+  SALES_IDX=new Map(); SALES_INFO=null; SALES_FKT=new Map();
   try{ _invalidatePoItemIdx(); }catch(e){}
   const add=(k,item,r)=>{
     let m=SALES_IDX.get(k); if(!m){ m=new Map(); SALES_IDX.set(k,m); }
@@ -4778,6 +4778,7 @@ function buildSalesIdx(){
     a.dus+=r.dus; a.val+=r.val; if(r.ts>a.ts) a.ts=r.ts;
   };
   for(const r of SALES_ROWS){
+    if(!r.po) continue;                    // baris yang hanya punya No Faktur: dibaca lewat _salesFktMap
     const item=normItemKey(r.item);
     add(normPoKey(r.po),item,r);
     for(const k of new Set(_poTokens(r.po))) add(k,item,r);
@@ -4793,7 +4794,27 @@ function _poTokens(s){
   for(const x of runs){ const z=x.replace(/^0+/,''); if(z.length>=7) out.push('T:'+z); }
   return out;
 }
+/* ===== Pencocokan berdasarkan No Faktur ===== */
+let SALES_FKT=new Map();
+function isFktNo(s){ return String(s||'').indexOf('FKT:')===0; }
+function fktList(s){ return String(s||'').replace(/^FKT:/,'').split(/[,;\n]+/).map(x=>x.trim()).filter(x=>normPoKey(x)); }
+function fktRows(s){ const set=new Set(fktList(s).map(normPoKey)); return SALES_ROWS.filter(r=>r.fkt&&set.has(normPoKey(r.fkt))); }
+function _salesFktMap(s){
+  let m=SALES_FKT.get(s);
+  if(m===undefined){
+    m=new Map();
+    for(const r of fktRows(s)){
+      const item=normItemKey(r.item);
+      let a=m.get(item); if(!a){ a={dus:0,val:0,ts:0}; m.set(item,a); }
+      a.dus+=r.dus; a.val+=r.val; if(r.ts>a.ts) a.ts=r.ts;
+    }
+    if(!m.size) m=null;
+    SALES_FKT.set(s,m);
+  }
+  return m;
+}
 function _salesPoMap(fpp){
+  if(isFktNo(fpp)) return _salesFktMap(fpp);
   let m=SALES_IDX.get(normPoKey(fpp)); if(m) return m;
   for(const k of _poTokens(fpp)){ m=SALES_IDX.get(k); if(m) return m; }
   return null;
@@ -4801,6 +4822,11 @@ function _salesPoMap(fpp){
 /* Info tambahan dari CSV penjualan per PO (Entity, Branch, Salesperson, Kode Outlet) & Brand per item */
 let SALES_INFO=null;
 function salesInfoFor(fpp,itemNo){
+  if(isFktNo(fpp)){
+    const rs=fktRows(fpp), f=k=>(rs.find(r=>r[k])||{})[k]||'';
+    const bd=(rs.find(r=>r.bd&&normItemKey(r.item)===normItemKey(itemNo))||{}).bd||'';
+    return {bd,ent:f('ent'),brn:f('brn'),sp:f('sp'),cc:f('cc')};
+  }
   if(!SALES_INFO){
     SALES_INFO={po:new Map(),brand:new Map()};
     for(const r of SALES_ROWS){
@@ -4819,6 +4845,7 @@ function salesInfoFor(fpp,itemNo){
 function salesDiagFor(fpp,itemNo){
   if(!SALES_IDX.size) return 'Data penjualan kosong / belum terbaca. Upload ulang CSV.';
   let m=_salesPoMap(fpp);
+  if(!m && isFktNo(fpp)) return 'No Faktur "'+fktList(fpp).join(', ')+'" tidak ada di kolom No Faktur penjualan.';
   if(!m) return 'No PO "'+fpp+'" tidak ada di kolom Po Customer penjualan.';
   const list=[...m.keys()].join(', ');
   if(!normItemKey(itemNo)) return 'PO ada di penjualan, tapi No Item sistem kosong (item belum termapping di Master Barang Sistem). Item di penjualan: '+list;
@@ -5012,11 +5039,11 @@ function salesPoHit(fpp){
 }
 /* Nomor PO koreksi: HANYA dipakai untuk mencocokkan data penjualan. Nomor PO di list tetap apa adanya. */
 function poFixKey(account,fpp){ return 'PO##'+(account||'')+'##'+(fpp||''); }
-function hasPoFix(account,fpp){ const o=RL_MANUAL[poFixKey(account,fpp)]; return !!(o&&o.poFix); }
-function poSalesNo(account,fpp){ const o=RL_MANUAL[poFixKey(account,fpp)]; return (o&&o.poFix)?o.poFix:fpp; }
-function setPoFix(account,fpp,nf){
+function hasPoFix(account,fpp){ const o=RL_MANUAL[poFixKey(account,fpp)]; return !!(o&&(o.poFix||o.fkt)); }
+function poSalesNo(account,fpp){ const o=RL_MANUAL[poFixKey(account,fpp)]; if(o&&o.fkt) return 'FKT:'+o.fkt; return (o&&o.poFix)?o.poFix:fpp; }   // No Faktur diutamakan
+function setPoFix(account,fpp,nf,fkt){
   const k=poFixKey(account,fpp);
-  if(!nf) delete RL_MANUAL[k]; else RL_MANUAL[k]={poFix:nf};
+  if(!nf && !fkt) delete RL_MANUAL[k]; else RL_MANUAL[k]={poFix:nf,fkt:fkt||''};
   saveRlManual();
 }
 function openRlModal(r){
@@ -5028,14 +5055,18 @@ function openRlModal(r){
   ov.style.cssText='position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:99999;display:flex;align-items:center;justify-content:center';
   const inS='width:100%;box-sizing:border-box;background:var(--surface2);border:1px solid var(--border);color:var(--text);padding:8px 10px;border-radius:6px;font-size:13px;margin-top:4px';
   ov.innerHTML=`<div style="background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:20px;width:620px;max-width:94vw;max-height:92vh;overflow:auto">
-    <div style="font-weight:700;margin-bottom:4px">Update Nomor PO</div>
+    <div style="font-weight:700;margin-bottom:4px">Update Nomor PO / No Faktur</div>
     <div style="font-size:11.5px;color:var(--muted);margin-bottom:12px">Salah ketik nomor PO? Masukkan nomor PO yang benar untuk dicocokkan ke data penjualan. Nomor PO di list tidak berubah.</div>
     <label style="font-size:12px;display:block">Nomor PO terbaca dashboard
       <input type="text" readonly style="${inS};opacity:.7" value="${escHtmlSimple(oldFpp)}"></label>
     <label style="font-size:12px;display:block;margin-top:10px">Nomor PO yang benar (ketik ulang)
-      <input id="poNew" type="text" autocomplete="off" spellcheck="false" style="${inS}" placeholder="ketik nomor PO yang benar" value="${escHtmlSimple(poSalesNo(account,oldFpp))}"></label>
+      <input id="poNew" type="text" autocomplete="off" spellcheck="false" style="${inS}" placeholder="ketik nomor PO yang benar" value="${escHtmlSimple((RL_MANUAL[poFixKey(account,oldFpp)]||{}).poFix||oldFpp)}"></label>
     <div id="poHint" style="font-size:11.5px;margin-top:8px;min-height:16px"></div>
     <div style="font-size:11px;color:var(--muted);margin-top:8px">Dipakai untuk semua item pada PO ini (${nItems} item) saat membaca realisasi. Tulis sama persis seperti kolom <b>Po Customer</b> di CSV penjualan.</div>
+    <label style="font-size:12px;display:block;margin-top:14px">No Faktur (opsional)
+      <input id="fktNew" type="text" autocomplete="off" spellcheck="false" style="${inS}" placeholder="ketik No Faktur; lebih dari satu dipisah koma" value="${escHtmlSimple((RL_MANUAL[poFixKey(account,oldFpp)]||{}).fkt||'')}"></label>
+    <div id="fktHint" style="font-size:11.5px;margin-top:8px;min-height:16px"></div>
+    <div style="font-size:11px;color:var(--muted)">Jika diisi, realisasi dibaca dari No Faktur, bukan dari Nomor PO. Kosongkan untuk kembali memakai Nomor PO.</div>
     <div id="rlDelBox" style="margin-top:14px;border-top:1px solid var(--border);padding-top:12px"></div>
     <div style="display:flex;gap:8px;margin-top:16px;justify-content:flex-end;align-items:center">
       ${mk.upd?'<button type="button" id="rlReset" class="sbtn" style="margin-right:auto" title="Hapus realisasi manual lama pada item ini">Hapus realisasi manual</button>':''}
@@ -5123,6 +5154,20 @@ function openRlModal(r){
     else hint.innerHTML='<span style="color:#b45309;font-weight:600">✗ Belum ditemukan di data penjualan (Po Customer)</span>';
   };
   inp.addEventListener('input',showHint); showHint();
+  const fin=ov.querySelector('#fktNew'), fhint=ov.querySelector('#fktHint');
+  const showFktHint=()=>{
+    const list=fktList(fin.value);
+    const msg=(c,t)=>'<div style="color:'+c+';font-weight:600">'+t+'</div>';
+    if(!list.length){ fhint.innerHTML=''; return; }
+    if(!SALES_ROWS.some(x=>x.fkt)){ fhint.innerHTML=msg('#b45309','Data penjualan belum memuat No Faktur. Upload ulang CSV penjualan dari Metabase.'); return; }
+    fhint.innerHTML=list.map(no=>{
+      const rows=fktRows(no), name=escHtmlSimple(no);
+      if(!rows.length) return msg('#b45309','✗ '+name+' belum ditemukan di data penjualan');
+      const n=new Set(rows.map(x=>normItemKey(x.item))).size;
+      return msg('#15803d','✓ '+name+' ditemukan ('+n+' item, '+rp2(rows.reduce((t,x)=>t+x.val,0))+')');
+    }).join('');
+  };
+  fin.addEventListener('input',showFktHint); showFktHint();
   setTimeout(()=>{ inp.focus(); inp.select(); },30);
   ov.querySelector('#rlCancel').onclick=close;
   ov.addEventListener('mousedown',e=>{ if(e.target===ov) close(); });
@@ -5134,11 +5179,12 @@ function openRlModal(r){
   };
   const save=()=>{
     const nf=inp.value.trim();
-    setPoFix(account,oldFpp,nf);
+    setPoFix(account,oldFpp,nf,fktList(fin.value).join(', '));
     close(); POSTAT=null; render();
   };
   ov.querySelector('#rlSave').onclick=save;
   inp.addEventListener('keydown',e=>{ if(e.key==='Enter'){ e.preventDefault(); save(); } else if(e.key==='Escape') close(); });
+  fin.addEventListener('keydown',e=>{ if(e.key==='Enter'){ e.preventDefault(); save(); } else if(e.key==='Escape') close(); });
 }
 function refreshSalesInfo(){
   try{ if(typeof drawVsActual==='function') drawVsActual(); }catch(e){}
@@ -5176,15 +5222,17 @@ async function salesHandleFile(file){
     let cItem=col('Item No Breakdown'); if(cItem<0) cItem=col('Item No');
     const cDate=col('Invoice Date: Day');
     const cEnt=col('Entity Name'), cBrn=col('Branch Name'), cSp=col('Salesperson'), cCc=col('Sell To Customer Code'), cBd=col('Brand');
+    const fktNames=['nofaktur','nomorfaktur','fakturno','faktur','noinvoice','nomorinvoice','invoiceno','invoicenumber'];
+    const cFkt=hdr.findIndex(h=>fktNames.includes(h.replace(/[^a-z0-9]/g,'')));
     const miss=[]; if(cPo<0)miss.push('Po Customer'); if(cVal<0)miss.push('Sum of Line Incl Ppn'); if(cDus<0)miss.push('Sum of Qty In Max Uom Breakdown'); if(cItem<0)miss.push('Item No Breakdown');
     if(miss.length){ alert('Kolom wajib tidak ditemukan di CSV: '+miss.join(', ')); return; }
     const rows=[];
     for(let i=1;i<tbl.length;i++){
-      const r=tbl[i]; const po=(r[cPo]||'').trim(); if(!po) continue;
+      const r=tbl[i]; const po=(r[cPo]||'').trim(), fkt=cFkt>=0?(r[cFkt]||'').trim():''; if(!po&&!fkt) continue;
       let ts=0;
       if(cDate>=0){ const d=parseAnyDate((r[cDate]||'').replace(',','')); if(d) ts=d.getTime(); }
       const g=c=>c>=0?(r[c]||'').trim():'';
-      rows.push({po,item:(r[cItem]||'').trim(),ts,dus:parseIdNum(r[cDus]),val:parseIdNum(r[cVal]),ent:g(cEnt),brn:g(cBrn),sp:g(cSp),cc:g(cCc),bd:g(cBd)});
+      rows.push({po,fkt,item:(r[cItem]||'').trim(),ts,dus:parseIdNum(r[cDus]),val:parseIdNum(r[cVal]),ent:g(cEnt),brn:g(cBrn),sp:g(cSp),cc:g(cCc),bd:g(cBd)});
     }
     if(!rows.length){ alert('Tidak ada baris dengan Po Customer di file ini.'); return; }
     /* MERGE per rentang tanggal invoice: baris lama yang tanggalnya berada di dalam rentang file baru
@@ -5225,6 +5273,7 @@ async function salesHandleFile(file){
       const no=poSalesNo(a.acc,a.fpp), d=String(no||'').replace(/\D/g,'');
       let why='', cand=[];
       if(!SALES_IDX.size) why='Data penjualan belum diupload';
+      else if(!_salesPoMap(no) && isFktNo(no)) why='No Faktur yang diisi tidak ada di data penjualan';
       else if(!_salesPoMap(no)){
         why='No PO tidak ada di kolom Po Customer penjualan';
         if(d.length>=8){ for(const t of ['S'+d.slice(-7),'P'+d.slice(0,7)]) for(const c of (idxs.get(t)||[])) if(c!==d&&!cand.includes(c)) cand.push(c); }
