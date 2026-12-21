@@ -4798,7 +4798,7 @@ function _poTokens(s){
 let SALES_FKT=new Map();
 function isFktNo(s){ return String(s||'').indexOf('FKT:')===0; }
 function fktList(s){ return String(s||'').replace(/^FKT:/,'').split(/[,;\n]+/).map(x=>x.trim()).filter(x=>normPoKey(x)); }
-function fktRows(s){ const set=new Set(fktList(s).map(normPoKey)); return SALES_ROWS.filter(r=>r.fkt&&set.has(normPoKey(r.fkt))); }
+function fktRows(s){ const set=new Set(fktList(s).map(normPoKey)); return SALES_ROWS.filter(r=>r.fkt&&fktList(r.fkt).some(x=>set.has(normPoKey(x)))); }   // satu sel bisa berisi beberapa nomor
 function _salesFktMap(s){
   let m=SALES_FKT.get(s);
   if(m===undefined){
@@ -5222,8 +5222,9 @@ async function salesHandleFile(file){
     let cItem=col('Item No Breakdown'); if(cItem<0) cItem=col('Item No');
     const cDate=col('Invoice Date: Day');
     const cEnt=col('Entity Name'), cBrn=col('Branch Name'), cSp=col('Salesperson'), cCc=col('Sell To Customer Code'), cBd=col('Brand');
-    const fktNames=['nofaktur','nomorfaktur','fakturno','faktur','noinvoice','nomorinvoice','invoiceno','invoicenumber'];
-    const cFkt=hdr.findIndex(h=>fktNames.includes(h.replace(/[^a-z0-9]/g,'')));
+    const fktNames=['idsinvoiceno','nofaktur','nomorfaktur','fakturno','faktur','noinvoice','nomorinvoice','invoiceno','invoicenumber'];
+    const hKey=hdr.map(h=>h.replace(/[^a-z0-9]/g,''));
+    const cFkt=fktNames.map(n=>hKey.indexOf(n)).find(i=>i>=0) ?? -1;
     const miss=[]; if(cPo<0)miss.push('Po Customer'); if(cVal<0)miss.push('Sum of Line Incl Ppn'); if(cDus<0)miss.push('Sum of Qty In Max Uom Breakdown'); if(cItem<0)miss.push('Item No Breakdown');
     if(miss.length){ alert('Kolom wajib tidak ditemukan di CSV: '+miss.join(', ')); return; }
     const rows=[];
